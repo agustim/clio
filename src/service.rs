@@ -83,6 +83,11 @@ impl AppState {
             self.db.add_report(existing.id, user.id).await?;
 
             let needs = matches!(existing.status, LinkStatus::Pending | LinkStatus::Failed);
+            if needs {
+                // Un humà el torna a reportar: permet reintentar-lo encara que
+                // abans hagués quedat marcat com a fallada permanent.
+                self.db.set_permanent_failure(existing.id, false).await?;
+            }
             return Ok(ReportOutcome {
                 link_id: existing.id,
                 is_new: false,
@@ -160,6 +165,7 @@ impl AppState {
 
     /// Reencua un link: torna l'estat a Pending i el posa a la cua shallow.
     pub async fn retry_link(&self, link_id: Uuid) -> Result<()> {
+        self.db.set_permanent_failure(link_id, false).await?;
         self.db.set_link_status(link_id, LinkStatus::Pending).await?;
         self.enqueue(link_id);
         Ok(())
@@ -178,7 +184,37 @@ impl AppState {
         if !shallow.is_empty() || !deep.is_empty() {
             tracing::info!(shallow = shallow.len(), deep = deep.len(), "recovered pending jobs");
         }
+        self.exclude_blocklisted_failures().await?;
         Ok(())
+    }
+
+    /// Exclou del reaper els links fallits que ja són a la blocklist (patrons
+    /// regex): no té sentit reintentar-los. S'executa a l'arrencada; els nous
+    /// bloquejos automàtics ja marquen el link en el moment.
+    pub async fn exclude_blocklisted_failures(&self) -> Result<usize> {
+        let patterns = self.db.blocklist_patterns().await?;
+        if patterns.is_empty() {
+            return Ok(0);
+        }
+        let regexes: Vec<regex::Regex> = patterns
+            .iter()
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .collect();
+        if regexes.is_empty() {
+            return Ok(0);
+        }
+        let candidates = self.db.failed_links_urls().await?;
+        let mut n = 0usize;
+        for (id, url) in candidates {
+            if regexes.iter().any(|re| re.is_match(&url)) {
+                self.db.set_permanent_failure(id, true).await?;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            tracing::info!(n, "blocklist: links fallits exclosos del reaper");
+        }
+        Ok(n)
     }
 
     /// Drenatge gradual: re-encua fins a `limit` links fallits (els més antics

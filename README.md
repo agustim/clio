@@ -358,8 +358,10 @@ docker compose -f docker-compose.stream.yml pull && docker compose -f docker-com
 - `scripts/stream.sh` — captura l'overlay i el puja per RTMP a **totes** les
   plataformes amb clau configurada. Per defecte (`STREAM_MODE=tee`) **codifica el
   vídeo UNA sola vegada** i el muxer `tee` d'ffmpeg el fa arribar a totes; un
-  watcher reinicia el flux si una plataforma cau (reconnexió) i re-prova amb
-  calma (`TEE_RETRY_SECS`) les que ja eren avall a l'inici. Amb
+  watcher reinicia el flux si una plataforma cau a mig directe (reconnexió); si
+  una plataforma no arriba a obrir en arrencar (clau invàlida, directe inactiu,
+  EIO...) i una altra continua emetent, la ignora sense tallar el directe bo
+  (`TEE_RETRY_OPEN_FAILS=1` per reintentar-la igualment cada `TEE_RETRY_SECS`). Amb
   `STREAM_MODE=split` cada plataforma té el **seu propi ffmpeg i la seva pròpia
   reconnexió** (més aïllament, però codifica el doble en mode software). En
   tots dos modes un watchdog reinicia el Chromium si mor (verificant per `/proc`
@@ -371,8 +373,8 @@ docker compose -f docker-compose.stream.yml pull && docker compose -f docker-com
   buida "This space intentionally blank…"). Després de tocar-lo cal
   `docker compose -f docker-compose.stream.yml up -d --build stream`.
 - Variables: `STREAM_MODE` (`tee` per defecte = 1 sola codificació; `split` = 1
-  ffmpeg per plataforma), `TEE_WARMUP_SECS` (per defecte 20) i `TEE_RETRY_SECS`
-  (per defecte 300), `OVERLAY_URL`, `TWITCH_RTMP_URL` (default
+  ffmpeg per plataforma), `TEE_WARMUP_SECS` (per defecte 20), `TEE_RETRY_SECS`
+  (per defecte 300) i `TEE_RETRY_OPEN_FAILS` (per defecte 0), `OVERLAY_URL`, `TWITCH_RTMP_URL` (default
   `rtmp://live.twitch.tv/app`), `TWITCH_STREAM_KEY`, `YOUTUBE_RTMP_URL` (default
   `rtmp://a.rtmp.youtube.com/live2`; versió xifrada: `rtmps://a.rtmp.youtube.com/live2`)
   i `YOUTUBE_STREAM_KEY` (`YouTube Studio > Crea > Emet en directe`; cal un directe

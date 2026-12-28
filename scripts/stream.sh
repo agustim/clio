@@ -26,12 +26,16 @@
 #   TEE_WARMUP_SECS  Mode tee: segons que passen abans d'actuar sobre un "slave
 #                    failed". Una plataforma que falla DINS aquesta finestra
 #                    s'interpreta com "ja era avall en arrencar": no es reinicia
-#                    de cop (per no fer flap), només es re-prova cada
-#                    TEE_RETRY_SECS. Per defecte 20.
+#                    de cop (per no fer flap). Per defecte 20.
 #   TEE_RETRY_SECS   Mode tee: quan una plataforma s'ha marcat com a avall,
 #                    cada quants segons es reinicia el flux per retrobar-la
 #                    (el directe fa un petit tall en cada intent, només mentre
 #                    hi hagi una plataforma caiguda). Per defecte 300.
+#   TEE_RETRY_OPEN_FAILS  Mode tee: si val 1, una plataforma que directament
+#                    no s'obre en arrencar (clau/directe invàlid, EIO...) també
+#                    provoca un reinici del flux cada TEE_RETRY_SECS. Si val 0
+#                    (per defecte), s'ignora fins a reiniciar mentre una altra
+#                    plataforma sa segueixi emetent (no fem tallar el directe bo).
 #   TWITCH_STREAM_KEY  (opcional; https://dashboard.twitch.tv > Configuració > Curs)
 #   TWITCH_RTMP_URL    (default rtmp://live.twitch.tv/app)
 #   YOUTUBE_STREAM_KEY (opcional; YouTube Studio > "Crea > Emet en directe" >
@@ -84,6 +88,7 @@ VAAPI_QP="${VAAPI_QP:-26}"
 STREAM_MODE="$(printf '%s' "${STREAM_MODE:-tee}" | tr '[:upper:]' '[:lower:]')"
 TEE_WARMUP_SECS="${TEE_WARMUP_SECS:-20}"
 TEE_RETRY_SECS="${TEE_RETRY_SECS:-300}"
+TEE_RETRY_OPEN_FAILS="${TEE_RETRY_OPEN_FAILS:-0}"
 DISPLAY=:99
 CHROME_PROFILE="${CHROME_PROFILE:-/tmp/clio-chrome}"
 
@@ -398,16 +403,40 @@ stream_to() {
 #   - un "slave failed" DINS el warmup (la plataforma ja era avall en arrencar)
 #     -> només marca un downflag; el retryer la tornarà a provar cada
 #     TEE_RETRY_SECS reiniciant el flux, sense picar cada pocs segons.
+#   - un "error opening" seguit de "Slave muxer #... failed" (no ha arribat a
+#     obrir mai: clau invàlida, directe inactiu, EIO...): si una altra
+#     plataforma sa continua emetent, no es reinicia el flux (TEE_RETRY_OPEN_FAILS=0).
 # Els watchers es destrueixen sols quan ffmpeg mor (tail --pid i /proc).
 start_tee_watchdog() {
   local log="$1" pid="$2" flag="$3"
   (
-    local start
+    local start open_failed=0
     start=$(date +%s)
     tail -n +1 -F --pid="$pid" "$log" 2>/dev/null | while IFS= read -r line; do
       case "$line" in
+        *"error opening"*)
+          open_failed=1
+          ;;
         *"Slave muxer #"*"failed"*)
-          if [ $(( $(date +%s) - start )) -gt "$TEE_WARMUP_SECS" ]; then
+          if [ "$open_failed" = 1 ]; then
+            open_failed=0
+            case "$line" in
+              *"continuing with 0/"*)
+                echo "[tee] $(mask_urls "$line")" >&2
+                echo "[tee] cap plataforma activa; reinicio el flux." >&2
+                kill "$pid" 2>/dev/null
+                ;;
+              *)
+                if [ "$TEE_RETRY_OPEN_FAILS" = 1 ]; then
+                  touch "$flag"
+                  echo "[tee] plataforma rebutjada en obrir; es re-provarà cada ${TEE_RETRY_SECS}s." >&2
+                else
+                  echo "[tee] $(mask_urls "$line")" >&2
+                  echo "[tee] plataforma rebutjada en obrir (clau/directe inactiu?); la ignoro fins a reiniciar el flux (TEE_RETRY_OPEN_FAILS=1 per reintentar cada ${TEE_RETRY_SECS}s)." >&2
+                fi
+                ;;
+            esac
+          elif [ $(( $(date +%s) - start )) -gt "$TEE_WARMUP_SECS" ]; then
             echo "[tee] $(mask_urls "$line")" >&2
             echo "[tee] plataforma caiguda: reinicio per re-conectar." >&2
             kill "$pid" 2>/dev/null

@@ -73,6 +73,10 @@ impl Db {
                 "012_audio_script",
                 include_str!("../migrations/012_audio_script.sql"),
             ),
+            (
+                "013_permanent_failure",
+                include_str!("../migrations/013_permanent_failure.sql"),
+            ),
         ];
 
         for (name, sql) in migrations {
@@ -581,6 +585,51 @@ impl Db {
         Ok(())
     }
 
+    /// Marca/desmarca un link com a fallada permanent (exclòs del reaper).
+    pub async fn set_permanent_failure(&self, link_id: Uuid, permanent: bool) -> Result<()> {
+        sqlx::query("UPDATE links SET permanent_failure = ? WHERE id = ?")
+            .bind(i64::from(permanent))
+            .bind(link_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Marca com a permanent tots els links fallits amb aquesta URL exacta
+    /// (p.ex. quan la URL entra a la blocklist automàtica).
+    pub async fn mark_url_permanent(&self, url: &str) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE links SET permanent_failure = 1 \
+             WHERE url = ? AND (status = 'failed' \
+                OR (status = 'done' AND deep_status = 'failed'))",
+        )
+        .bind(url)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// URLs dels links fallits (shallow o deep) que encara no estan marcats
+    /// com a permanents. Usat a l'arrencada per excloure els que ja són a la
+    /// blocklist.
+    pub async fn failed_links_urls(&self) -> Result<Vec<(Uuid, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, url FROM links WHERE permanent_failure = 0 \
+             AND (status = 'failed' OR (status = 'done' AND deep_status = 'failed'))",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    parse_uuid(r.get::<String, _>("id").as_str()),
+                    r.get::<String, _>("url"),
+                )
+            })
+            .collect())
+    }
+
     pub async fn update_link_analysis(
         &self,
         link_id: Uuid,
@@ -592,7 +641,7 @@ impl Db {
         let tags = serde_json::to_string(&analysis.tags)?;
         sqlx::query(
             "UPDATE links SET title = ?, summary = ?, link_type = ?, tags = ?, sentiment = ?, \
-             image_url = ?, status = 'done', updated_at = ? WHERE id = ?",
+             image_url = ?, status = 'done', permanent_failure = 0, updated_at = ? WHERE id = ?",
         )
         .bind(title)
         .bind(&analysis.summary)
@@ -628,7 +677,7 @@ impl Db {
         let stats = code_stats.map(serde_json::to_string).transpose()?;
         sqlx::query(
             "UPDATE links SET deep_summary = ?, code_stats = ?, deep_status = 'done', \
-             updated_at = ? WHERE id = ?",
+             permanent_failure = 0, updated_at = ? WHERE id = ?",
         )
         .bind(deep_summary)
         .bind(stats)
@@ -783,7 +832,8 @@ impl Db {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT id FROM links WHERE status = 'failed' ORDER BY updated_at ASC LIMIT ?",
+            "SELECT id FROM links WHERE status = 'failed' AND permanent_failure = 0 \
+             ORDER BY updated_at ASC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(&self.pool)
@@ -798,7 +848,7 @@ impl Db {
         }
         let rows = sqlx::query(
             "SELECT id FROM links WHERE status = 'done' AND deep_status = 'failed' \
-             ORDER BY updated_at ASC LIMIT ?",
+             AND permanent_failure = 0 ORDER BY updated_at ASC LIMIT ?",
         )
         .bind(limit)
         .fetch_all(&self.pool)
@@ -1175,6 +1225,42 @@ mod tests {
         );
         // limit 0/negatiu: cap.
         assert!(db.social_deep_pending_ids(0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaper_skips_permanent_failures_until_cleared() {
+        let db = temp_db().await;
+        let reporter = Uuid::new_v4();
+
+        let retryable = db.create_link("https://ex.com/retryable", reporter).await.unwrap();
+        db.set_link_status(retryable.id, LinkStatus::Failed).await.unwrap();
+
+        let permanent = db.create_link("https://ex.com/permanent", reporter).await.unwrap();
+        db.set_link_status(permanent.id, LinkStatus::Failed).await.unwrap();
+        db.set_permanent_failure(permanent.id, true).await.unwrap();
+
+        assert_eq!(
+            db.oldest_failed_shallow_ids(10).await.unwrap(),
+            vec![retryable.id],
+            "el fallit permanent no ha de sortir al reaper"
+        );
+
+        db.set_permanent_failure(permanent.id, false).await.unwrap();
+        let ids = db.oldest_failed_shallow_ids(10).await.unwrap();
+        assert_eq!(ids.len(), 2);
+
+        // Deep fallit permanent: també exclòs.
+        let deep = db.create_link("https://ex.com/deep", reporter).await.unwrap();
+        db.set_link_status(deep.id, LinkStatus::Done).await.unwrap();
+        db.set_deep_status(deep.id, DeepStatus::Failed).await.unwrap();
+        db.set_permanent_failure(deep.id, true).await.unwrap();
+        assert!(db.oldest_failed_deep_ids(10).await.unwrap().is_empty());
+
+        // Bloquejar la URL marca permanent els seus links fallits.
+        db.set_link_status(deep.id, LinkStatus::Failed).await.unwrap();
+        db.set_permanent_failure(deep.id, false).await.unwrap();
+        assert_eq!(db.mark_url_permanent("https://ex.com/deep").await.unwrap(), 1);
+        assert!(!db.oldest_failed_shallow_ids(10).await.unwrap().contains(&deep.id));
     }
 
     fn analysis() -> crate::models::Analysis {

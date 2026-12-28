@@ -161,6 +161,10 @@ async fn auto_blocklist(state: &AppState, url: &str, n: i64) {
         // Un patró duplicat (ja bloquejat) no és un error real.
         Err(e) => tracing::warn!(error = %e, %pattern, "auto-blocklist: add_block (potser duplicat)"),
     }
+    // Els links fallits d'aquesta URL ja no s'han de reintentar mai més.
+    if let Err(e) = state.db.mark_url_permanent(url).await {
+        tracing::warn!(error = %e, %url, "auto-blocklist: no s'ha pogut marcar el link com a permanent");
+    }
     // Ja no cal el comptador un cop bloquejada.
     if let Err(e) = state.db.clear_url_fail_count(url).await {
         tracing::warn!(error = %e, %url, "clear fail count fallit");
@@ -198,6 +202,9 @@ async fn handle(state: &AppState, job: Job) {
                         return;
                     }
                     tracing::error!(link_id = %job.link_id, error = %e, "shallow job failed");
+                    if e.is_permanent() {
+                        let _ = state.db.set_permanent_failure(job.link_id, true).await;
+                    }
                     notify_failure(state, job.link_id, "Anàlisi", &e.to_string()).await;
                 }
             }
@@ -211,6 +218,9 @@ async fn handle(state: &AppState, job: Job) {
                         return;
                     }
                     tracing::error!(link_id = %job.link_id, error = %e, "deep job failed");
+                    if e.is_permanent() {
+                        let _ = state.db.set_permanent_failure(job.link_id, true).await;
+                    }
                     notify_failure(state, job.link_id, "Anàlisi profunda", &e.to_string()).await;
                 }
             }

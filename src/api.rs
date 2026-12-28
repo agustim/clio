@@ -298,6 +298,7 @@ async fn reprocess_link(
     state.db.link_by_id(uuid).await?.ok_or(AppError::NotFound)?;
 
     // Reinicia estat perquè el pipeline (shallow -> deep) torni a córrer.
+    state.db.set_permanent_failure(uuid, false).await?;
     state.db.set_link_status(uuid, LinkStatus::Pending).await?;
     state.db.set_deep_status(uuid, DeepStatus::None).await?;
     state.enqueue(uuid);
